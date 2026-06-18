@@ -1,0 +1,294 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage{booktabs}
+\usepackage{enumitem}
+
+\title{Putting Simulator --- Theory \& Model Reference}
+\author{Chonklabs Golf}
+\date{June 2026}
+
+\begin{document}
+\maketitle
+
+%--------------------------------------------------------------------
+\section{What This Model Does (and Doesn't Do)}
+%--------------------------------------------------------------------
+
+This simulator answers a simple question: \emph{if I know the slope of the
+green and its speed, where should I aim and how hard should I hit it?}
+
+It models the ball as a point mass rolling on a tilted plane with
+Coulomb-like rolling resistance calibrated to a Stimpmeter reading.
+A fourth-order Runge--Kutta integrator tracks the ball from launch to
+rest (or capture by the hole).  An optimizer then searches over aim and
+launch speed to find the putt that enters the hole with a user-chosen
+rollout distance past it.
+
+\paragraph{What the model considers.}
+\begin{itemize}[nosep]
+  \item Gravity acting on a sloped surface (constant or spatially varying).
+  \item Rolling resistance derived from the Stimpmeter rating.
+  \item Full 2D trajectory with lateral break from cross-slopes.
+  \item Geometric hole capture (ball center passes within one cup radius).
+  \item Rollout estimation past the hole for speed control.
+\end{itemize}
+
+\paragraph{What the model does \emph{not} consider.}
+\begin{itemize}[nosep]
+  \item Grain --- on Bermuda greens or in late afternoon, grain can
+        dominate break on slow, short putts.
+  \item Wind, moisture, or temperature effects on green speed.
+  \item Ball spin (backspin, sidespin, skid-to-roll transition) ---
+        the ball is assumed to be in a pure-roll state from the start.
+  \item Speed-dependent hole capture (``lip-outs'') --- the hole is
+        treated as a geometric gate, not a 3D cavity.
+  \item Elevation change between ball and hole beyond what the slope
+        angle implies (i.e.\ no multi-tier greens).
+  \item Imperfect contact (thin hits, toe strikes, putter loft variation).
+\end{itemize}
+
+\paragraph{Where it is useful.}
+Building green-reading intuition on greens with a single, roughly
+constant slope --- the vast majority of 5--20\,ft putts on bent-grass
+greens.  The ``around the clock'' starburst view shows how break changes
+with approach direction at a glance; the optimizer gives a concrete
+aim-and-speed recommendation you can rehearse before stepping up.
+
+\paragraph{Where it is \emph{not} useful.}
+Complex multi-break putts with grain, very long lag putts where
+green-speed variation matters more than a single slope reading, or
+any situation where the model's missing physics (grain, moisture,
+lip-outs) dominates the outcome.  It is a training tool for
+intuition, not a shot-by-shot oracle.
+
+%--------------------------------------------------------------------
+\section{Coordinate System}
+%--------------------------------------------------------------------
+
+The simulation frame places the ball at the origin and the hole at
+$(D, 0)$ along the positive $x$-axis, where $D$ is the straight-line
+distance.  The $y$-axis points to the golfer's left.
+
+For a constant-slope green measured with a digital inclinometer,
+the two readings are:
+\begin{itemize}[nosep]
+  \item $s_\parallel$: slope along the ball--hole line
+        ($+$ = uphill toward hole), degrees.
+  \item $s_\perp$: cross-slope ($+$ = surface falls to the left), degrees.
+\end{itemize}
+These are converted to a gradient vector
+\begin{equation}
+  \mathbf{s} = (s_x,\, s_y)
+  = \bigl(-\!\tan s_\parallel,\;-\tan s_\perp\bigr)
+  \label{eq:slope}
+\end{equation}
+where the sign convention is: $s_x > 0$ means the surface rises in the
+$+x$ direction (uphill toward the hole).
+
+%--------------------------------------------------------------------
+\section{Slope Field}
+%--------------------------------------------------------------------
+
+A \textbf{constant field} returns the same $\mathbf{s}$ everywhere ---
+appropriate for a single inclinometer reading on a uniform section of
+green.
+
+A \textbf{spatially varying field} is built from $N$ point
+measurements $\{(\mathbf{r}_k, \mathbf{s}_k)\}$ and interpolated to
+any query point $\mathbf{r}$ by either:
+
+\paragraph{Inverse-distance weighting (IDW).}
+\begin{equation}
+  \mathbf{s}(\mathbf{r})
+  = \frac{\displaystyle\sum_k w_k \,\mathbf{s}_k}
+         {\displaystyle\sum_k w_k},
+  \qquad
+  w_k = \frac{1}{\|\mathbf{r} - \mathbf{r}_k\|^p + \epsilon}
+  \label{eq:idw}
+\end{equation}
+with $p = 2$ and a small $\epsilon$ to avoid division by zero.
+
+\paragraph{Linear (Delaunay) interpolation.}
+Scipy's \texttt{LinearNDInterpolator} triangulates the measurement
+nodes and interpolates linearly inside each triangle, with
+nearest-neighbor extrapolation outside the convex hull.
+
+%--------------------------------------------------------------------
+\section{Equations of Motion}
+%--------------------------------------------------------------------
+
+The ball is a point mass at position $\mathbf{r} = (x, y)$ with
+velocity $\mathbf{v} = (v_x, v_y)$.  The acceleration has two
+components: the gravitational pull along the slope and rolling
+resistance opposing the velocity.
+
+\begin{align}
+  a_x &= -g\,s_x - \mu_r\,g\;\frac{v_x}{\sqrt{v_x^2 + v_y^2 + \epsilon^2}}
+  \label{eq:ax} \\[4pt]
+  a_y &= -g\,s_y - \mu_r\,g\;\frac{v_y}{\sqrt{v_x^2 + v_y^2 + \epsilon^2}}
+  \label{eq:ay}
+\end{align}
+
+The small regularizer $\epsilon$ (default $10^{-4}$\,m/s) prevents
+a singularity in the friction direction as the ball approaches rest.
+
+%--------------------------------------------------------------------
+\section{Rolling Resistance from the Stimpmeter}
+%--------------------------------------------------------------------
+
+The Stimpmeter launches a ball from a fixed height at initial speed
+$v_S = 1.83$\,m/s.  On a flat, level green the ball decelerates at
+$\mu_r g$ and rolls a measured distance $L$ (in feet).  Kinematics
+give:
+\begin{equation}
+  \mu_r = \frac{v_S^2}{2\,g\,L_{\mathrm{m}}}
+  \label{eq:mu}
+\end{equation}
+where $L_{\mathrm{m}} = L \times 0.3048$ is the roll distance in
+meters.  A stimp rating of 10\,ft yields $\mu_r \approx 0.056$.
+
+%--------------------------------------------------------------------
+\section{Initial Conditions}
+%--------------------------------------------------------------------
+
+The golfer specifies two controls:
+\begin{enumerate}[nosep]
+  \item \textbf{Aim} ($a$, inches): lateral offset at the hole plane.
+        The aim angle is $\theta = \arctan(a / D)$.
+  \item \textbf{Equivalent flat distance} ($d_{\mathrm{eq}}$, feet):
+        the flat-green putt whose launch speed matches the desired
+        speed.  The launch speed is
+        \begin{equation}
+          v_0 = \sqrt{2\,\mu_r\,g\,d_{\mathrm{eq}} \cdot 0.3048}
+          \label{eq:v0}
+        \end{equation}
+\end{enumerate}
+
+The initial state vector is
+\begin{equation}
+  \mathbf{z}_0 = (0,\;0,\;v_0 \cos\theta,\;v_0 \sin\theta).
+  \label{eq:state0}
+\end{equation}
+
+%--------------------------------------------------------------------
+\section{Integration}
+%--------------------------------------------------------------------
+
+The state $\mathbf{z} = (x, y, v_x, v_y)$ is advanced with a
+classical fourth-order Runge--Kutta scheme at fixed time step
+$\Delta t = 1$\,ms:
+\begin{equation}
+  \mathbf{z}_{n+1} = \mathbf{z}_n
+  + \frac{\Delta t}{6}\bigl(\mathbf{k}_1 + 2\mathbf{k}_2
+    + 2\mathbf{k}_3 + \mathbf{k}_4\bigr).
+  \label{eq:rk4}
+\end{equation}
+At each sub-step the slope field is queried at the ball's current
+position, so spatially varying slopes are handled automatically.
+
+%--------------------------------------------------------------------
+\section{Stopping and Holing Conditions}
+%--------------------------------------------------------------------
+
+The simulation terminates when both:
+\begin{equation}
+  |\mathbf{v}| < v_{\mathrm{stop}} = 0.02\;\text{m/s}
+  \qquad\text{and}\qquad
+  g\,|\mathbf{s}| < \mu_s\,g
+  \label{eq:stop}
+\end{equation}
+i.e.\ the ball is slow \emph{and} the local slope is not steep enough
+to re-accelerate it ($\mu_s = 1.2\,\mu_r$ serves as a static-friction
+threshold).
+
+The ball is considered holed if at any time step its center passes
+within one cup radius ($R_{\mathrm{hole}} = 2.125''$) of the hole
+center.  This is a geometric test; speed-dependent capture is not
+modeled.
+
+%--------------------------------------------------------------------
+\section{Rollout Estimation}
+%--------------------------------------------------------------------
+
+To evaluate ``how far past the hole would this putt go,'' the
+simulator re-launches the ball from the hole position with the
+velocity it had at closest approach:
+\begin{equation}
+  d_{\mathrm{rollout}} = \text{distance from hole to where the
+  re-launched ball stops.}
+  \label{eq:rollout}
+\end{equation}
+This uses the same RK4 integrator on the same slope field, so
+uphill rollout is shorter than downhill --- matching reality.
+
+%--------------------------------------------------------------------
+\section{Optimization}
+%--------------------------------------------------------------------
+
+The optimizer finds the aim and speed that hole the putt with a
+desired rollout distance (default 18\,inches past the hole).  It
+solves:
+
+\begin{equation}
+  \min_{a,\; d_{\mathrm{eq}}} \;
+  \bigl(10\,\Delta_{\mathrm{miss}}\bigr)^2
+  + \bigl(\Delta_{\mathrm{rollout}}\bigr)^2
+  \label{eq:cost}
+\end{equation}
+
+where $\Delta_{\mathrm{miss}}$ is the closest-approach distance to the
+hole center (inches) and $\Delta_{\mathrm{rollout}}$ is the rollout
+error from the target (inches).  The factor of~10 on the miss term
+heavily penalizes missing the hole over imperfect speed.
+
+\paragraph{Algorithm.}
+Scipy's adaptive Nelder--Mead simplex method, with:
+\begin{itemize}[nosep]
+  \item \textbf{Initial guess:} aim at zero offset, simulate, measure
+        the lateral miss at the hole plane, and negate it as the aim
+        seed.  Speed seed is the hole distance plus the desired rollout.
+  \item \textbf{Initial simplex:} three vertices ---
+        $(a_0, d_0)$, $(a_0 + 12'', d_0)$, $(a_0, 1.4\,d_0)$ ---
+        wide enough that the solver explores both aim and speed
+        dimensions from the start.
+  \item \textbf{Tolerances:} $x_{\mathrm{atol}} = 0.05$,
+        $f_{\mathrm{atol}} = 0.01$, up to 500 iterations.
+\end{itemize}
+
+Each cost evaluation runs a full RK4 simulation plus a rollout
+re-launch, so a typical optimization takes 200--400 simulations
+($\sim$0.3\,s on a laptop).
+
+\paragraph{Output.}
+The optimizer returns:
+\begin{itemize}[nosep]
+  \item Aim offset (inches left or right of the hole).
+  \item Equivalent flat distance (feet) --- ``hit it like an
+        $X$-foot putt on a flat green.''
+  \item Rollout past the hole (inches).
+  \item Whether the putt was holed in the final check simulation.
+  \item The full trajectory for visualization.
+\end{itemize}
+
+%--------------------------------------------------------------------
+\section{Single-Plane Reduction}
+%--------------------------------------------------------------------
+
+For a constant slope defined by magnitude $\sigma$ (degrees) and
+direction $\delta$ (degrees, $0^\circ$ = downhill toward the ball),
+the gradient in the simulation frame is:
+
+\begin{equation}
+  \mathbf{s}
+  = \bigl(-|\tan\sigma|\cos\delta,\;\;|\tan\sigma|\sin\delta\bigr).
+  \label{eq:singleplane}
+\end{equation}
+
+This is the parameterization used by the Streamlit app's
+Golfer's View, where a single slope magnitude and direction slider
+fully specify the green.
+
+\end{document}
